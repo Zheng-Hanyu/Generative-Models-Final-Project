@@ -4,7 +4,7 @@ import copy
 import os
 
 import torch
-from .trees import Tree, build, markov_lattice
+from trees import Tree, build
 
 
 def event():
@@ -14,13 +14,14 @@ def event():
 
 
 class Study:
-    def __init__(self, slots=7, capacity=None):
+    def __init__(self, slots=7, capacity=None, concurrency=1):
         self.slots = slots
+        self.concurrency = concurrency
         self.capacity = capacity or slots
-        self.shared_chain = False
+        self.adaptive_tree = False
         self.graphs = {}
         self.detailed = os.getenv("TREE_TELEMETRY") == "1"
-        from .packed import PackedVerifier
+        from packed import PackedVerifier
 
         self.verifier = PackedVerifier()
         self.start("off", 8, 1, 7)
@@ -32,25 +33,40 @@ class Study:
             branching,
             depth,
         )
-        self.traces = []
+        self.verifier.max_depth = depth
         self.tree = None
         self.verifier.active = False
         self.verifier.path = None
-        self.req = None
+        self.pending = {}
+        self.verifier.paths_to_pack = []
+        self.verifier.uniform_path = None
+        self.batch_sizes = {}
+        self.native_steps = 0
+        self.uniform_steps = 0
+        self.tree_round = False
         self.width = None
+        self.proposal_widths = {}
         self.events = {k: [] for k in ("draft", "build", "verify")}
         if self.detailed:
             self.events.update(prefill=[], target_forward=[], sample_commit=[])
         self.rounds = []
         self.current = None
         self.verify_start = None
-        self.chain_tokens = None
-        self.edges = None
 
     def metrics(self):
         torch.cuda.synchronize()
+        if self.rounds:
+            counts = iter(torch.cat([r["committed"] for r in self.rounds]).tolist())
+            for metrics in self.rounds:
+                metrics["committed"] = sum(
+                    next(counts) for _ in range(metrics["requests"])
+                )
         return {
             "rounds": self.rounds,
+            "proposal_widths": self.proposal_widths,
+            "tree_batch_sizes": self.batch_sizes,
+            "native_speculative_steps": self.native_steps,
+            "uniform_tree_steps": self.uniform_steps,
             "stage_ms": {
                 k: sum(a.elapsed_time(b) for a, b in v) for k, v in self.events.items()
             },
@@ -60,7 +76,6 @@ class Study:
         from vllm.v1.worker.gpu.model_runner import GPUModelRunner
         from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
         from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
-        from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
         from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 
         original_sample = GPUModelRunner.sample
@@ -68,8 +83,8 @@ class Study:
         original_propose = DFlashSpeculator.propose
         original_set = DraftTokensHandler.set_draft_tokens
         original_prepare = GPUModelRunner.prepare_attn
+        original_discard = DraftTokensHandler.discard
         original_init = DFlashSpeculator.__init__
-        original_ds = DSparkSpeculator._sample_sequential
         original_df = DFlash2Speculator._generate_draft
 
         def init(spec, vllm_config, device):
@@ -80,25 +95,58 @@ class Study:
 
         def prepare(runner, input_batch):
             result = original_prepare(runner, input_batch)
-            if self.tree is not None and input_batch.num_draft_tokens:
-                self.verifier.begin(input_batch, self.tree)
+            self.tree_round = False
+            self.verifier.target_batch = input_batch
+            self.verifier.norm_segments = None
+            if input_batch.num_reqs > 1:
+                offsets = input_batch.cu_num_logits_np
+                self.verifier.projection_splits = {
+                    int(offsets[-1]): tuple(map(int, offsets[1:] - offsets[:-1])),
+                    input_batch.num_tokens: tuple(
+                        map(int, input_batch.num_scheduled_tokens)
+                    ),
+                }
+            if (
+                input_batch.num_draft_tokens
+                and not input_batch.has_structured_output_reqs
+            ):
+                proposals = [self.pending.pop(req, None) for req in input_batch.req_ids]
+                widths = input_batch.num_draft_tokens_per_req
+                if not input_batch.has_prefill and all(
+                    tree is not None
+                    and 0 < drafts < tree.tokens.shape[1]
+                    and scheduled == drafts + 1
+                    for tree, drafts, scheduled in zip(
+                        proposals, widths, input_batch.num_scheduled_tokens
+                    )
+                ):
+                    self.verifier.begin_batch(input_batch, proposals)
+                    self.tree_round = True
+                    self.uniform_steps += self.verifier.uniform is not None
+                    size = input_batch.num_reqs
+                    self.batch_sizes[size] = self.batch_sizes.get(size, 0) + 1
+                elif any(tree is not None for tree in proposals):
+                    # The native greedy sampler accepts a linear prefix only if
+                    # every token agrees with its sequential target prediction.
+                    self.native_steps += 1
             return result
 
         def execute(runner, *args, **kwargs):
-            if self.mode not in ("off", "capture") and self.current is not None:
+            if self.mode != "off" and self.current is not None:
                 self.verify_start = event()
-            elif self.detailed and self.mode not in ("off", "capture"):
+            elif self.detailed and self.mode != "off":
                 self.prefill_start = event()
             return original_execute(runner, *args, **kwargs)
 
         def sample(runner, hidden, batch, grammar):
-            detailed = self.detailed and self.mode not in ("off", "capture")
+            detailed = self.detailed and self.mode != "off"
             if detailed:
                 forward_end = event()
             if self.verifier.active:
                 result = self.verifier.accept(runner, hidden, batch)
             else:
                 result = original_sample(runner, hidden, batch, grammar)
+            self.verifier.target_batch = None
             if detailed:
                 if self.current is None:
                     self.events["prefill"].append((self.prefill_start, event()))
@@ -107,33 +155,30 @@ class Study:
                         (self.verify_start, forward_end)
                     )
                     self.events["sample_commit"].append((forward_end, event()))
-            if self.mode == "capture":
-                sampled, count, _ = result
-                if int(count[0]) != 1 or batch.num_draft_tokens:
-                    raise RuntimeError(
-                        f"Replay requires one AR step, got {int(count[0])} with {batch.num_draft_tokens} drafts"
-                    )
-                sampled.sampled_token_ids[0, 0] = self.truth[len(self.traces)]
-                return result
-            if self.mode in ("off", "capture") or self.current is None:
+            if self.mode == "off" or self.current is None:
                 return result
             self.events["verify"].append((self.verify_start, event()))
-            sampled, count, _ = result
-            committed = int(count[0])
+            _, count, _ = result
             self.current["steps"] += 1
             self.current["verified_inputs"] += int(batch.num_tokens)
-            self.current["committed"] += committed
+            self.current["committed"] = count
+            self.current["requests"] = batch.num_reqs
+            self.current["tree"] = self.tree_round
             self.rounds.append(self.current)
             self.current = self.tree = None
             return result
 
-        def record_lattice(spec, ids, edges, anchor):
-            self.edges = (ids, edges, anchor)
-            if self.mode == "capture":
-                return
+        def record_lattice(ids, edges, anchor):
             start = event()
-            key = (self.mode, self.budget, self.branching, self.depth)
-            if os.getenv("TREE_CUDA_GRAPH", "1") == "1":
+            budget = self.budget
+            if self.adaptive_tree:
+                # Use the active batch that produces these proposals. A common
+                # width keeps the next verifier step eligible for graph replay.
+                budget = min(budget, 32 if ids.shape[0] == 1 else 16)
+            key = (self.mode, budget, self.branching, self.depth)
+            # Multi-request proposals may outlive this step if the scheduler
+            # temporarily leaves a request unscheduled.
+            if ids.shape[0] == 1 and os.getenv("TREE_CUDA_GRAPH", "1") == "1":
                 if key not in self.graphs:
                     buffers = tuple(t.clone() for t in (ids, edges, anchor))
                     build(*buffers, *key)
@@ -156,18 +201,6 @@ class Study:
                 "committed": 0,
             }
 
-        def ds(spec, num_reqs, head_hidden):
-            if self.mode in ("off", "chain"):
-                return original_ds(spec, num_reqs, head_hidden)
-            assert num_reqs == 1
-            h = head_hidden[spec.sample_indices[: spec.num_speculative_steps]]
-            base = spec.model.compute_draft_logits(h).unsqueeze(0)
-            anchor = spec.input_buffers.input_ids[spec._anchor_idx[:1]]
-            ids, edges = markov_lattice(spec.model, base, anchor)
-            record_lattice(spec, ids, edges, anchor)
-            if self.mode == "capture":
-                return original_ds(spec, num_reqs, head_hidden)
-
         def df(
             spec,
             num_reqs,
@@ -177,7 +210,7 @@ class Study:
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         ):
-            if self.mode in ("off", "chain"):
+            if self.mode == "off":
                 return original_df(
                     spec,
                     num_reqs,
@@ -187,7 +220,6 @@ class Study:
                     num_tokens_across_dp,
                     cudagraph_runtime_mode,
                 )
-            assert num_reqs == 1
             last = spec._run_model(
                 num_tokens_padded,
                 attn_metadata,
@@ -196,25 +228,15 @@ class Study:
                 cudagraph_runtime_mode,
             )
             n = spec.num_speculative_steps
-            h = last[spec.sample_indices[:n]].reshape(1, n, -1)
+            h = last[spec.sample_indices[: num_reqs * n]].reshape(num_reqs, n, -1)
             ids, unary = spec.model.compute_candidates(h.flatten(0, 1))
-            ids = ids.reshape(1, n, spec.top_k)
+            ids = ids.reshape(num_reqs, n, spec.top_k)
             scores = spec._score_candidates(ids, unary.reshape_as(ids), h)
-            anchor = spec.input_buffers.input_ids[:1]
-            record_lattice(spec, ids, scores.float().log_softmax(-1), anchor)
-            if self.mode == "capture":
-                spec.candidate_sampler.sample(
-                    ids,
-                    scores,
-                    1,
-                    spec.sample_pos,
-                    spec.sample_idx_mapping,
-                    spec.temperature,
-                    spec.seeds,
-                    spec.draft_tokens,
-                    spec.draft_logits,
-                    spec.use_fp64_gumbel,
-                )
+            query_width = spec.num_query_per_req
+            anchor = spec.input_buffers.input_ids[
+                : num_reqs * query_width : query_width
+            ]
+            record_lattice(ids, scores.float().log_softmax(-1), anchor)
 
         def propose(spec, input_batch, *args, **kwargs):
             batch = input_batch
@@ -228,10 +250,7 @@ class Study:
                 native = original_propose(spec, batch, *args, **kwargs)
                 self.width = native.size(1)
                 return pad(native)
-            assert batch.num_reqs == 1
-            if self.req != batch.req_ids[0]:
-                self.req = batch.req_ids[0]
-                self.current = self.tree = None
+            self.current = self.tree = None
             start = event()
             path = self.verifier.path
             if path is not None:
@@ -241,6 +260,24 @@ class Study:
                 for features in aux or [args[2]]:
                     features[: path.numel()].copy_(features.index_select(0, path))
                 self.verifier.path = None
+            if self.verifier.uniform_path is not None:
+                paths, width = self.verifier.uniform_path
+                rows, kept = paths.shape
+                for features in args[3] or [args[2]]:
+                    view = features[: rows * width].reshape(
+                        rows, width, features.size(-1)
+                    )
+                    indices = paths[..., None].expand(-1, -1, view.size(-1))
+                    view[:, :kept].copy_(view.gather(1, indices))
+                self.verifier.uniform_path = None
+            if self.verifier.paths_to_pack:
+                paths = self.verifier.paths_to_pack
+                for features in args[3] or [args[2]]:
+                    for offset, local_path in paths:
+                        features[offset : offset + local_path.numel()].copy_(
+                            features.index_select(0, local_path + offset)
+                        )
+                self.verifier.paths_to_pack = []
             num_builds = len(self.events["build"])
             draft = original_propose(spec, batch, *args, **kwargs)
             end = event()
@@ -248,39 +285,19 @@ class Study:
                 self.width = 0
                 self.events["draft"].append((start, end))
                 return pad(draft)
-            if self.mode == "capture":
-                ids, edge, anchor = self.edges
-                self.traces.append(
-                    (
-                        ids[0].cpu(),
-                        edge[0].cpu(),
-                        anchor[0].cpu(),
-                        draft[0].cpu().clone(),
-                    )
-                )
-                self.width = 0
-            elif self.mode == "chain":
-                self.width = draft.size(1)
-                self.current = {
-                    "nodes": self.width + 1,
-                    "steps": 0,
-                    "verified_inputs": 0,
-                    "committed": 0,
-                }
-                if self.shared_chain:
-                    depths = torch.arange(self.width + 1, device=draft.device).reshape(
-                        1, -1
-                    )
-                    self.tree = Tree(
-                        torch.cat(
-                            (spec.input_buffers.input_ids[:1].reshape(1, 1), draft), 1
-                        ),
-                        depths - 1,
-                        depths,
-                    )
-            else:
-                draft = self.tree.tokens[:, 1:]
-                self.width = draft.size(1)
+            draft = self.tree.tokens[:, 1:]
+            self.width = draft.size(1)
+            self.proposal_widths[self.width + 1] = (
+                self.proposal_widths.get(self.width + 1, 0) + 1
+            )
+            if self.tree is not None:
+                for row, req in enumerate(batch.req_ids):
+                    # The single-request builder reuses its CUDA graph output.
+                    tensors = (self.tree.tokens, self.tree.parents, self.tree.depths)
+                    pieces = [t[row : row + 1] for t in tensors]
+                    if self.concurrency > 1 and batch.num_reqs == 1:
+                        pieces = [t.clone() for t in pieces]
+                    self.pending[req] = Tree(*pieces)
             # Split at the build interval to avoid double-counting GPU timeline.
             if len(self.events["build"]) > num_builds:
                 a, b = self.events["build"][-1]
@@ -294,12 +311,16 @@ class Study:
                 drafts = drafts[:, : self.width]
             return original_set(handler, batch, drafts)
 
+        def discard(handler, req):
+            self.pending.pop(req, None)
+            return original_discard(handler, req)
+
         GPUModelRunner.execute_model = execute
         GPUModelRunner.prepare_attn = prepare
         DFlashSpeculator.__init__ = init
         GPUModelRunner.sample = sample
-        DSparkSpeculator._sample_sequential = ds
         DFlash2Speculator._generate_draft = df
         DFlashSpeculator.propose = propose
         DraftTokensHandler.set_draft_tokens = publish
+        DraftTokensHandler.discard = discard
         self.verifier.install()

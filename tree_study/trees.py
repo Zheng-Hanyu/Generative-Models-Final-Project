@@ -19,43 +19,6 @@ class Tree:
         )
 
 
-def markov_lattice(model, base, anchor, shortlist=2048, beam=32):
-    """SpecPilot wide Markov lattice. Retain full-vocabulary tail mass before beam selection."""
-    if model.draft_id_to_target_id is not None or getattr(
-        model, "has_recurrent_markov_head", False
-    ):
-        raise ValueError(
-            "This adapter requires the pinned full-vocabulary vanilla Markov head."
-        )
-    head = model.model.markov_head
-    base = base.float()
-    values, ids = base.topk(shortlist, dim=-1)
-    total = base.logsumexp(-1)
-    tail = total + torch.log1p(
-        -(values.logsumexp(-1) - total).exp().clamp(max=1 - 1e-7)
-    )
-    keys = head.markov_w2.weight[ids]
-    parent = anchor.long().reshape(1, 1)
-    path = torch.zeros_like(parent, dtype=torch.float32)
-    candidates, edges = [], []
-    for slot in range(base.size(1)):
-        bias = torch.bmm(head.markov_w1(parent), keys[:, slot].transpose(1, 2)).float()
-        logits = values[:, slot, None] + bias * model.logits_processor.scale
-        logp = (
-            logits
-            - torch.logaddexp(logits.logsumexp(-1), tail[:, slot, None])[..., None]
-        )
-        path, chosen = (path[..., None] + logp).amax(1).topk(beam)
-        parent = ids[:, slot].gather(1, chosen)
-        candidates.append(parent)
-        edges.append(
-            logp.gather(2, chosen[:, None].expand(-1, logp.size(1), -1)).expand(
-                -1, beam, -1
-            )
-        )
-    return torch.stack(candidates, 1), torch.stack(edges, 1)
-
-
 @triton.jit
 def _grow(
     ids,

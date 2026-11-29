@@ -1,20 +1,42 @@
-# B200 上的树形投机解码
+# B200 上的 DFlash2 树形投机解码
 
-固定 Qwen3.8-27B-FP8 和 drafter 权重，在单张 B200 上做 batch size 1 的 greedy 解码。4 条 SpecBench 提示，每条生成 64 个 token，重复两次。98 个配置共 784 条请求均与独立 AR 逐 token 一致。
+DFlash2 平行提出多个候选续写，Qwen3.8-27B-FP8 批量验证树节点，解码器只提交被接受的路径。实现按并发调整树宽，并用 CUDA Graph 和融合 KV 收集减少验证开销。
 
-原生 AR 在相同 4 条提示上生成 256 个 token，用时 10.599 秒，端到端吞吐为 **24.15 tokens/s**。下表最后一列以该吞吐为分母。
+## 当前实现
 
-| Drafter | 原生 Chain | Fixed 最快 | Best-first 最快（基础验证器） | Best-first + MLP Graph + Fused KV | 优化后 / 原生 AR |
-|---|---:|---:|---:|---:|---:|
-| DSpark | 50.68 | 70.54 | 77.86 | 94.07 | 3.89× |
-| DFlash2 | 63.76 | 83.71 | 105.61 | **123.86** | **5.13×** |
+单张 B200，vLLM 0.34，16 条 SpecBench 提示，每条最多 128 个输出 token。continuous + ragged 场景下，两轮共 32 条请求。每条输出的 token ID 序列与独立原生 greedy AR 的同长度前缀匹配。结论为 empirical / conditional on `H_visit`。
 
-前三个吞吐列来自拓扑扫描。优化列来自独立预热的交替对照，固定为 32 节点、分支 8、深度 16。
+| 并发 | 逐 token 匹配 |
+|---:|---:|
+| 1 | [32/32](data/c1/) |
+| 4 | [32/32](data/c4/) |
+| 8 | [32/32](data/c8/) |
+| 16 | [32/32](data/c16/) |
 
-单位为端到端 tokens/s，含 prefill。节点预算包含 anchor。预算为 8、16、24、32 时，DFlash2 Best-first 的最高吞吐依次为 **81.03、92.64、84.10、105.61**。每个预算在同一批提示上选取分支数和深度的最快组合。固定这两个参数与节点预算后，Best-first 在 48 对对照中有 46 对吞吐更高。
+C16 热轮为 **1,227.1 tok/s**，比同配置工程优化前的 **1,201.5 tok/s** 快 **2.13%**。每个验证步平均耗时从 31.747 ms 降到 30.920 ms。首轮为 695.6 tok/s，优化前为 708.9 tok/s。六项消融与完整的 C1 48 提示结果见 [r2 交付记录](delivery-r2.md)。
 
-**树搜索与验证。** DSpark 用 Markov head，DFlash2 用 Candidate Selector，为每个父节点计算子节点分数。Fixed 按层扩展，Best-first 按累计条件对数概率扩展。两者复用同一 Triton 建树核。目标模型通过原生 FlashAttention 读取各节点的祖先 KV，Gated DeltaNet 沿父索引更新分支状态，最终只提交被选路径。GPU 建树通过 768 次参考搜索对照。独立离线回放与在线运行有 158/784 条请求的提交轮次边界不同，最终 token 相同。
+## 与朴素投机解码的速度对比
 
-**验证是主要耗时。** 在 32 节点、分支 8、深度 16 的预热对照中，DFlash2 每轮 draft、建树、验证分别为 4.57、0.053、37.06 ms。对目标模型的 64 层 MLP 使用 CUDA Graph，并融合 KV 收集后，验证降至 **29.80 ms**，端到端吞吐从 **104.05 升至 123.86 tokens/s**；相同设置下 DSpark 从 **79.24 升至 94.07**。Nsight 的独立采集中，GPU kernel 活跃时间占比从 30.2% 升至 34.0%。这些结果来自短提示、小样本，长上下文需另测。
+![B200 上原生链式投机解码和优化树的吞吐对比](tree-vs-native-chain.png)
 
-[核心实现](../../tree_study/) 适配 vLLM 0.34.0 的同步 V2 worker、TP=1。集成入口在 tree_study.hooks.Study。构造引擎前安装一次 hooks，每次请求前选择策略、预算、分支数和深度；树实验为 32 节点预留 31 个草稿位置。
+图使用此前同一工作负载的测量。单张 B200、C1、4 条 SpecBench 提示，每条输出 64 token，吞吐包含 prefill。DFlash2 原生链式实现为 63.76 tok/s，优化树为 123.86 tok/s，约 **1.94 倍**。DSpark 对应为 50.68 和 94.07 tok/s，约 **1.86 倍**。图中的历史 C1 实验与上面的 r2 C16 测量使用不同负载。
+
+[历史实验报告](initial-study.md) · [绘图数据](data/chain-comparison.csv) · [绘图脚本](../../src/plot_tree_chain.py)
+
+## 复现
+
+使用 vLLM 0.34 环境和空闲 B200。将 `TREE_TARGET` 指向 Qwen3.8-27B-FP8 权重，将 `TREE_MODEL_DIR` 设为含 `Qwen3.8-27B-DFlash2` 子目录的路径。`TREE_PYTHON` 指向该环境的 Python。默认提示文件为仓库的 `data/spec_bench/question.jsonl`。
+
+```bash
+export TREE_GPU=7 TREE_SAMPLES=16 TREE_GPU_MEM=0.82
+export TREE_RUN_DIR=results-tree-study
+bash tree_study/on_gpu.sh ar
+for c in 1 4 8 16; do
+  bash tree_study/on_gpu.sh live --concurrency "$c" --continuous --ragged --repeat 2
+done
+bash tree_study/on_gpu.sh kernels --small-engineering
+bash tree_study/on_gpu.sh kernels --tree-wy
+python src/plot_tree_chain.py
+```
+
+绘图使用 Matplotlib 和仓库已有的字体及绘图样式。每组 live 结果附带源码 SHA-256 和输出 token ID。

@@ -1,8 +1,9 @@
-"""Greedy path selection and batched cache compaction for a batch-one verifier."""
+"""Greedy path selection and batched cache compaction for packed tree verification."""
 
 import torch
 import triton
 import triton.language as tl
+from gdn_wy import replay
 
 
 @triton.jit
@@ -16,7 +17,16 @@ def _select(
     rejected,
     N: tl.constexpr,
     P: tl.constexpr,
+    PATH: tl.constexpr,
 ):
+    req = tl.program_id(0)
+    token += req * N
+    parent += req * N
+    pred += req * N
+    path += req * PATH
+    emitted += req * N
+    count += req
+    rejected += req
     i = tl.arange(0, P)
     tokens = tl.load(token + i, i < N, other=-1)
     parents = tl.load(parent + i, i < N, other=-2)
@@ -28,6 +38,8 @@ def _select(
         tl.store(emitted + length, next_id)
         length += 1
         node = tl.max(tl.where((parents == node) & (tokens == next_id), i, -1), 0)
+    tl.store(path + i, 0, (i >= length) & (i < PATH))
+    tl.store(emitted + i, -1, (i >= length) & (i < N))
     tl.store(count, length)
     tl.store(rejected, N - length)
 
@@ -56,18 +68,27 @@ def _conv_commit(
     count,
     window,
     D: tl.constexpr,
+    RECORD: tl.constexpr,
     SH: tl.constexpr,
     SD: tl.constexpr,
     ST: tl.constexpr,
     SX: tl.constexpr,
     BLOCK: tl.constexpr,
+    LAYERS: tl.constexpr = 0,
+    PATH: tl.constexpr = 0,
+    N: tl.constexpr = 0,
 ):
     layer = tl.program_id(0)
+    if LAYERS:
+        req = layer // LAYERS
+        path += req * PATH
+        count += req
+        window += req * N * 4
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    slots = tl.load(ptrs + layer * 5 + 1).to(tl.pointer_type(tl.int32))
-    conv = tl.load(ptrs + layer * 5 + 2).to(tl.pointer_type(tl.bfloat16))
-    raw = tl.load(ptrs + layer * 5 + 3).to(tl.pointer_type(tl.bfloat16))
-    previous = tl.load(ptrs + layer * 5 + 4).to(tl.pointer_type(tl.int32))
+    slots = tl.load(ptrs + layer * RECORD + 1).to(tl.pointer_type(tl.int32))
+    conv = tl.load(ptrs + layer * RECORD + 2).to(tl.pointer_type(tl.bfloat16))
+    raw = tl.load(ptrs + layer * RECORD + 3).to(tl.pointer_type(tl.bfloat16))
+    previous = tl.load(ptrs + layer * RECORD + 4).to(tl.pointer_type(tl.int32))
     last = tl.load(count) - 1
     leaf = tl.load(path + last)
     base = conv + tl.load(slots).to(tl.int64) * SH
@@ -105,8 +126,14 @@ def _kv_commit(
     WIDTH: tl.constexpr,
     HEADS: tl.constexpr,
     BLOCK: tl.constexpr,
+    LAYERS: tl.constexpr = 0,
+    PATH: tl.constexpr = 0,
 ):
     layer = tl.program_id(0)
+    if LAYERS:
+        req = layer // LAYERS
+        path += req * PATH
+        count += req
     i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     cache = tl.load(ptrs + layer * 2).to(tl.pointer_type(tl.bfloat16))
     slots = tl.load(ptrs + layer * 2 + 1).to(tl.pointer_type(tl.int64))
@@ -129,13 +156,22 @@ def _kv_commit(
             tl.debug_barrier()
 
 
-def select_and_commit(tree, n, pred, window, records):
+def select_and_commit(tree, n, pred, window, records, gdn_shape=None, max_path=None):
+    path, out, count, rejected = select_and_commit_batch(
+        tree, n, pred, window, [records], gdn_shape, max_path
+    )
+    return path[0], out, count, rejected
+
+
+def select_and_commit_batch(tree, n, pred, window, records, gdn_shape, max_path):
     dev = pred.device
-    path = torch.zeros(n, device=dev, dtype=torch.int64)
-    out = torch.full((1, n), -1, device=dev, dtype=torch.int64)
-    count = torch.empty(1, device=dev, dtype=torch.int32)
+    requests = len(records)
+    path_width = max_path or n
+    path = torch.empty((requests, path_width), device=dev, dtype=torch.int64)
+    out = torch.empty((requests, n), device=dev, dtype=torch.int64)
+    count = torch.empty(requests, device=dev, dtype=torch.int32)
     rejected = torch.empty_like(count)
-    _select[(1,)](
+    _select[(requests,)](
         tree.tokens,
         tree.parents,
         pred,
@@ -145,22 +181,60 @@ def select_and_commit(tree, n, pred, window, records):
         rejected,
         n,
         triton.next_power_of_2(n),
+        path_width,
     )
-    recurrent = [r[1:] for r in records if r[0] == "gdn"]
-    attention = [r[1:] for r in records if r[0] == "kv"]
-    state, slots, conv, raw, previous = recurrent[0]
+    recurrent = [r[1:] for layers in records for r in layers if r[0] == "gdn"]
+    attention = [r[1:] for layers in records for r in layers if r[0] == "kv"]
+    state, slots, conv, raw, previous = recurrent[0][:5]
     assert slots.dtype == previous.dtype == torch.int32 and state.dtype == torch.float32
     assert raw.dtype == conv.dtype == torch.bfloat16
     rp = torch.tensor(
-        [[t.data_ptr() for t in r] for r in recurrent], device=dev, dtype=torch.int64
-    )
-    state_size = state[0].numel()
-    _state_copy[(len(recurrent), triton.cdiv(state_size, 1024))](
-        rp, path, count, state.stride(0), state_size, 1024
-    )
+        [[t.data_ptr() for t in r] for r in recurrent],
+        dtype=torch.int64,
+        pin_memory=True,
+    ).to(dev, non_blocking=True)
+    recurrent_layers = len(recurrent) // requests if requests > 1 else 0
+    if gdn_shape is None:
+        assert requests == 1
+        state_size = state[0].numel()
+        _state_copy[(len(recurrent), triton.cdiv(state_size, 1024))](
+            rp,
+            path,
+            count,
+            state.stride(0),
+            state_size,
+            1024,
+        )
+    else:
+        _, hv, _, v, *_ = gdn_shape
+        bv = 16
+        dt = recurrent[0][-1]
+        assert dt.dtype in (torch.bfloat16, torch.float32)
+        replay[(len(recurrent), hv, v // bv)](
+            rp,
+            path,
+            count,
+            *gdn_shape,
+            bv,
+            dt.dtype == torch.float32,
+            LAYERS=recurrent_layers,
+            PATH=path_width,
+            enable_fp_fusion=False,
+        )
     d = raw.shape[-1]
     _conv_commit[(len(recurrent), triton.cdiv(d, 128))](
-        rp, path, count, window, d, *conv.stride(), raw.stride(0), 128
+        rp,
+        path,
+        count,
+        window,
+        d,
+        len(recurrent[0]),
+        *conv.stride(),
+        raw.stride(0),
+        128,
+        LAYERS=recurrent_layers,
+        PATH=path_width,
+        N=n,
     )
     pages, loc = attention[0]
     assert (
@@ -170,11 +244,20 @@ def select_and_commit(tree, n, pred, window, records):
     )
     kp = torch.tensor(
         [[p.data_ptr(), s.data_ptr()] for p, s in attention],
-        device=dev,
         dtype=torch.int64,
-    )
+        pin_memory=True,
+    ).to(dev, non_blocking=True)
     _, page, heads, width = pages.shape
     _kv_commit[(len(attention), triton.cdiv(width * heads, 128))](
-        kp, path, count, page, *pages.stride()[:3], width, heads, 128
+        kp,
+        path,
+        count,
+        page,
+        *pages.stride()[:3],
+        width,
+        heads,
+        128,
+        LAYERS=len(attention) // requests if requests > 1 else 0,
+        PATH=path_width,
     )
     return path, out, count, rejected

@@ -1,0 +1,55 @@
+{
+  "phase": "live",
+  "features": {
+    "fused_kv": true,
+    "mlp_graph": true,
+    "gdn_graph": true,
+    "adaptive_tree": true,
+    "graph_shrink": true,
+    "merge_decoder_graphs": true
+  },
+  "verifier": "tree-wy",
+  "effective_combined_decoder_graph": true,
+  "effective_layer_graph_merge": true,
+  "split_bf16": true,
+  "budget": 32,
+  "branching": 8,
+  "target": "/home/model/Qwen3.8-27B-FP8",
+  "vllm": "0.34.0",
+  "source_sha256": {
+    "run.py": "efdfb55c7129412ef132d1dc756323eb34206af51f4cfdcc87969d45ec1f5cd5",
+    "hooks.py": "05abe2bd2fc7d9c6481afc9c58699edc49517bfe7b0f8a83c4e8de995434e56d",
+    "packed.py": "00855a8c5585957be7b652f2dfc0598af5f28c3e632535ced90a883268e65a36",
+    "mask.py": "7a58d9055412b603efb5723ff0d00f07bae3f47a3b70c3e4915a9c30788354a5",
+    "commit.py": "2ac8e5e915e44870c296321eb614de8046d8d6ab580dd3a615ede3bf4e88db1e",
+    "gdn_wy.py": "f2bd63bc15da7e63eb6e719d382aa49565b3c6bde97e08b7edca195098d0e1d4",
+    "trees.py": "cb726a5d7be69d44fbdda0dc3dfc5991d9b1ebd84853e2f5a0633c60661649ef"
+  },
+  "data": "/home/genai/tree-drafting/group-baselines/data/spec_bench/question.jsonl",
+  "sample_count": "16",
+  "gpu": 7,
+  "gpu_memory_utilization": 0.82,
+  "model": "dflash2",
+  "slots": 16,
+  "tokens": 128,
+  "concurrency": [
+    4
+  ],
+  "continuous": true,
+  "ragged": true,
+  "gdn_kernel": "triton",
+  "packed_single_token": "0",
+  "git": "533d8926664fdef9e89c27292ef001a36a4ebcad",
+  "argv": [
+    "tree_study/run.py",
+    "live",
+    "--concurrency",
+    "4",
+    "--repeat",
+    "2",
+    "--continuous",
+    "--ragged",
+    "--gpu",
+    "7"
+  ]
+}
