@@ -52,8 +52,7 @@ python src/unified_framework.py report \
 ## DFlash2 树形投机解码
 
 DFlash2 一次为多个可能的续写生成候选，Qwen3.8-27B-FP8 批量验证并提交接受的路径。在单张 B200、48 条 SpecBench 提示各 128 token 的连续批处理测试中，树形实现于 C1/C4/C16 分别达到 **286.1 / 594.7 / 1,176.8 tok/s**，相对同并发原生 AR 为 **11.8× / 6.1× / 3.2×**，相对原生 DFlash2 链式投机解码为 **3.7× / 2.6× / 1.7×**。
-
-一致性按顺序 AR（C1）的同长度前缀比较：树形 C1/C4 为 **48/48**，C16 为 **47/48**（prompt 95 在 token 41 起分歧，属于已记录的 C16 边界）。C1 原生链式与树形均为 48/48；C4/C16 的原生 AR 本身与 C1 序列只有 13/48、18/48 相同，说明批处理路径的数值不保序。一致性为 empirical / conditional on `H_visit`。
+单并发下树形投机解码生成的token序列与原生ar逐token一致，这是其他类似实现如[SpecPilot](https://arxiv.org/abs/2611.02501)不保证的，但是严格一致性尚未进行数学证明。
 
 ![原生 AR、原生链式投机解码与树形实现的吞吐对比](report/tree_drafting/tree-vs-native-48p.png)
 
