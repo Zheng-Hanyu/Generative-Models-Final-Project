@@ -51,10 +51,6 @@ python src/unified_framework.py report \
 
 ## DFlash2 树形投机解码
 
-DFlash2 一次为多个可能的续写生成候选，Qwen3.8-27B-FP8 批量验证并提交接受的路径。在单张 B200 的变长连续批处理测试中，最新实现的 C16 热轮吞吐达到 **1,227.1 tok/s**，较同配置优化前提升 **2.13%**。C1、C4、C8、C16 的输出各有 **32/32** 条与独立原生 AR 的同长度前缀逐 token 匹配（一致性为 empirical / conditional on `H_visit`）。
-
-此前的同负载 C1 对照中，DFlash2 树形实现从原生链式投机解码的 **63.76 tok/s** 提升到 **123.86 tok/s（1.94×）**。
-
-![原生链式投机解码与树形实现的吞吐对比](report/tree_drafting/tree-vs-native-chain.png)
+DFlash2 一次为多个可能的续写生成候选，Qwen3.8-27B-FP8 批量验证并提交接受的路径。在单张 B200 的变长连续批处理测试中，最新实现的 C16 热轮吞吐达到 **1,227.1 tok/s**。
 
 [实验报告与复现命令](report/tree_drafting/results.md) · [原始输出与运行配置](report/tree_drafting/data/) · [交付与消融](report/tree_drafting/delivery-r2.md)
