@@ -56,4 +56,4 @@ DFlash2 一次为多个可能的续写生成候选，Qwen3.8-27B-FP8 批量验�
 
 ![原生 AR、原生链式投机解码与树形实现的吞吐对比](report/tree_drafting/tree-vs-native-48p.png)
 
-[实验报告与复现命令](report/tree_drafting/results.md) · [原始输出与运行配置](report/tree_drafting/data/) · [交付与消融](report/tree_drafting/delivery-r2.md)
+[实验报告与复现命令](report/tree_drafting/results.md) · [原始输出与运行配置](report/tree_drafting/data/)

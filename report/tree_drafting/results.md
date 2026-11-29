@@ -13,7 +13,7 @@ DFlash2 平行提出多个候选续写，Qwen3.8-27B-FP8 批量验证树节点�
 | 8 | [32/32](data/c8/) |
 | 16 | [32/32](data/c16/) |
 
-C16 热轮为 **1,227.1 tok/s**，比同配置工程优化前的 **1,201.5 tok/s** 快 **2.13%**。每个验证步平均耗时从 31.747 ms 降到 30.920 ms。首轮为 695.6 tok/s，优化前为 708.9 tok/s。六项消融与完整的 C1 48 提示结果见 [r2 交付记录](delivery-r2.md)。
+C16 热轮为 **1,227.1 tok/s**，比同配置工程优化前的 **1,201.5 tok/s** 快 **2.13%**。每个验证步平均耗时从 31.747 ms 降到 30.920 ms。首轮为 695.6 tok/s，优化前为 708.9 tok/s。六项消融与完整的 C1 48 提示结果见提交历史。
 
 ## 48 提示并发对照
 
@@ -46,7 +46,7 @@ for c in 1 4 8 16; do
 done
 bash tree_study/on_gpu.sh kernels --small-engineering
 bash tree_study/on_gpu.sh kernels --tree-wy
-python src/plot_tree_chain.py
+python src/plot_tree_throughput.py
 ```
 
 绘图使用 Matplotlib 和仓库已有的字体及绘图样式。每组 live 结果附带源码 SHA-256 和输出 token ID。
