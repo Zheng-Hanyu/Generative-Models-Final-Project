@@ -51,10 +51,10 @@ python src/unified_framework.py report \
 
 ## DFlash2 树形投机解码
 
-DFlash2 一次为多个可能的续写生成候选，Qwen3.8-27B-FP8 批量验证并提交接受的路径。在单张 B200 的变长连续批处理测试中，最新实现的 C16 热轮吞吐达到 **1,227.1 tok/s**，较同配置优化前提升 **2.13%**。C1、C4、C8、C16 的输出各有 **32/32** 条与独立原生 AR 的同长度前缀逐 token 匹配（一致性为 empirical / conditional on `H_visit`）。
+DFlash2 一次为多个可能的续写生成候选，Qwen3.8-27B-FP8 批量验证并提交接受的路径。在单张 B200、48 条 SpecBench 提示各 128 token 的连续批处理测试中，树形实现于 C1/C4/C16 分别达到 **286.1 / 594.7 / 1,176.8 tok/s**，相对同并发原生 AR 为 **11.8× / 6.1× / 3.2×**，相对原生 DFlash2 链式投机解码为 **3.7× / 2.6× / 1.7×**。
 
-此前的同负载 C1 对照中，DFlash2 树形实现从原生链式投机解码的 **63.76 tok/s** 提升到 **123.86 tok/s（1.94×）**。
+一致性按顺序 AR（C1）的同长度前缀比较：树形 C1/C4 为 **48/48**，C16 为 **47/48**（prompt 95 在 token 41 起分歧，属于已记录的 C16 边界）。C1 原生链式与树形均为 48/48；C4/C16 的原生 AR 本身与 C1 序列只有 13/48、18/48 相同，说明批处理路径的数值不保序。一致性为 empirical / conditional on `H_visit`。
 
-![原生链式投机解码与树形实现的吞吐对比](report/tree_drafting/tree-vs-native-chain.png)
+![原生 AR、原生链式投机解码与树形实现的吞吐对比](report/tree_drafting/tree-vs-native-48p.png)
 
 [实验报告与复现命令](report/tree_drafting/results.md) · [原始输出与运行配置](report/tree_drafting/data/) · [交付与消融](report/tree_drafting/delivery-r2.md)

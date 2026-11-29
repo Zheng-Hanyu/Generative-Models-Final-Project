@@ -1,0 +1,15 @@
+{
+  "workload": "48 SpecBench prompts x 128 tokens, C1/C4/C16, second round",
+  "throughput_tok_s": {
+    "native_ar": {"1": 24.2, "4": 96.9, "16": 366.4},
+    "native_chain": {"1": 78.3, "4": 224.4, "16": 701.6},
+    "tree": {"1": 286.1, "4": 594.7, "16": 1176.8}
+  },
+  "match_vs_sequential_ar": {
+    "tree": {"1": 48, "4": 48, "16": 47},
+    "native_chain": {"1": 48, "4": 15, "16": 13},
+    "native_ar": {"1": 48, "4": 13, "16": 18}
+  },
+  "known_boundary": "C16 prompt 95, first diff at token 41",
+  "source": "results-snapshot-free/report-48p (ar.json, ar-c4.json, ar-c16.json, live-c1_4_16-n32-k8-dflash2-16.jsonl, chain.json)"
+}
