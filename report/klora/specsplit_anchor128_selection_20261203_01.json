@@ -1,0 +1,51 @@
+{
+  "state": "selected",
+  "selected_model": "specsplit_anchor128_selector",
+  "selected_run": "specsplit_anchor128_selector_e2_20261203_01",
+  "selected_export": "/home/genai/Generative-Models-Final-Project/checkpoints/klora/specsplit_anchor128_selector_e2_20261203_01/merged",
+  "selection_rule": "Highest geometric mean of K5/K7 acceptance-length ratios over Original on the same 48-row SpecBench validation split, using EOS masking, a 128-token output limit, and up to 128 anchors per row. The previous best and all three anchor128 candidates were reloaded in one process. No online test result was used.",
+  "validation_source": "/home/genai/Generative-Models-Final-Project/report/klora/runs/specsplit_anchor128_eval_20261203_01/result.json",
+  "validation_source_sha256": "edc608a116117bf5abdaec6bf9493ebe8d35de747dfbae697675b72da2397c1a",
+  "original_acceptance": {
+    "K5": 4.363478422164917,
+    "K7": 5.131104921301206
+  },
+  "selected_acceptance": {
+    "K5": 4.439865211645762,
+    "K7": 5.273938963810603
+  },
+  "selected_over_original": {
+    "K5": 1.0175059395487847,
+    "K7": 1.0278368976468282,
+    "geomean": 1.0226583731838526
+  },
+  "candidate_geomean_over_original": {
+    "specsplit_mixture": 1.0212967618635227,
+    "specsplit_anchor128_selector": 1.0226583731838526,
+    "specsplit_anchor128": 1.0219684647745135,
+    "specsplit_anchor128_from_continue2": 1.022403073620172
+  },
+  "paired_prompt_bootstrap_95_percent_interval": [
+    1.013561819382786,
+    1.033075435416649
+  ],
+  "paired_prompt_geometric_ratio": 1.0229110730367348,
+  "direct_geomean_over_previous_best": 1.0014038674095567,
+  "direct_over_previous_best_bootstrap_95_percent_interval": [
+    0.9991706141960263,
+    1.003705953954019
+  ],
+  "previous_best": "specsplit_mixture",
+  "previous_best_validation_source": "report/klora/runs/specsplit_eos128_eval_20261203_02/result.json",
+  "adapter_sha256": "0633874ebd91977e6cce46e906c7b526df61fde41f584a420140cba20b54b26f",
+  "native_mxfp8_parity": {
+    "path": "/home/genai/Generative-Models-Final-Project/report/klora/runs/specsplit_anchor128_selector_e2_20261203_01/native_parity.json",
+    "weights_checked": 46,
+    "all_bitwise_equal": true
+  },
+  "selector_isolation_check": "/home/genai/Generative-Models-Final-Project/report/klora/runs/specsplit_anchor128_eval_20261203_01/selector_isolation_check.json",
+  "training_audit": "/home/genai/Generative-Models-Final-Project/report/klora/anchor128_training_audit_20261203_01.json",
+  "benchmark_script_sha256_before_final_run": "caca6afe58769e3284fe10406f260ee2706f9ec758bfc97f68823ee212d52819",
+  "test_rows_used_for_training_validation_or_selection": 0,
+  "final_test_policy": "One selected anchor128 candidate only; Original-before/candidate/Original-after on the disjoint 144-row test pool with the deployed dynamic K5/K7 schedule and the same cells as specsplit_final_20261203_03."
+}
