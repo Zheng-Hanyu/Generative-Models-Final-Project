@@ -1,8 +1,4 @@
-# K-LoRA 方法与最终实验结果
-
-最终候选：`specsplit_anchor128_selector_e2_20261203_01`
-
-评估环境：Qwen3.8-27B-FP8 Target、MXFP8 Draft、vLLM 0.34.0、B200
+# K-LoRA 最终成果汇总
 
 ## 1. 方法概述
 
