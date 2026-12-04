@@ -1,0 +1,71 @@
+{
+  "label": "dynamic_bank_parity_20261204_04",
+  "checks": {
+    "k3": {
+      "candidate_ids_equal": true,
+      "candidate_scores_equal": true,
+      "sampled_drafts_equal": true,
+      "final_output_tokens_equal": true,
+      "graph": "FULL",
+      "query_width": 4,
+      "weight_bank": 3,
+      "execution": "eager",
+      "isolated_compile_caches": [
+        "/home/genai/Generative-Models-Final-Project/report/klora/runs/dynamic_bank_parity_20261204_04/bank-k3/compile-cache/k3",
+        "/home/genai/Generative-Models-Final-Project/report/klora/runs/dynamic_bank_parity_20261204_04/bank-k3/compile-cache/k7",
+        "/home/genai/Generative-Models-Final-Project/report/klora/runs/dynamic_bank_parity_20261204_04/bank-k3/compile-cache/k8"
+      ],
+      "frozen_context_and_live_kv_equal": true,
+      "shared_kv_across_captures": true
+    },
+    "k7": {
+      "candidate_ids_equal": true,
+      "candidate_scores_equal": true,
+      "sampled_drafts_equal": true,
+      "final_output_tokens_equal": true,
+      "graph": "FULL",
+      "query_width": 8,
+      "weight_bank": 7,
+      "execution": "eager",
+      "isolated_compile_caches": [
+        "/home/genai/Generative-Models-Final-Project/report/klora/runs/dynamic_bank_parity_20261204_04/bank-k7/compile-cache/k3",
+        "/home/genai/Generative-Models-Final-Project/report/klora/runs/dynamic_bank_parity_20261204_04/bank-k7/compile-cache/k7",
+        "/home/genai/Generative-Models-Final-Project/report/klora/runs/dynamic_bank_parity_20261204_04/bank-k7/compile-cache/k8"
+      ],
+      "frozen_context_and_live_kv_equal": true,
+      "shared_kv_across_captures": true
+    },
+    "k8": {
+      "candidate_ids_equal": true,
+      "candidate_scores_equal": true,
+      "sampled_drafts_equal": true,
+      "final_output_tokens_equal": true,
+      "graph": "FULL",
+      "query_width": 9,
+      "weight_bank": 8,
+      "execution": "eager",
+      "isolated_compile_caches": [
+        "/home/genai/Generative-Models-Final-Project/report/klora/runs/dynamic_bank_parity_20261204_04/bank-k8/compile-cache/k3",
+        "/home/genai/Generative-Models-Final-Project/report/klora/runs/dynamic_bank_parity_20261204_04/bank-k8/compile-cache/k7",
+        "/home/genai/Generative-Models-Final-Project/report/klora/runs/dynamic_bank_parity_20261204_04/bank-k8/compile-cache/k8"
+      ],
+      "frozen_context_and_live_kv_equal": true,
+      "shared_kv_across_captures": true
+    },
+    "switch_8_7_3_8": {
+      "observed": true,
+      "compressed_requested_k": [
+        8,
+        7,
+        8,
+        3,
+        8
+      ],
+      "events": 22,
+      "same_kv_storage_throughout": true,
+      "weight_bank_matches_requested_k": true
+    }
+  },
+  "comparison": "exact per-request candidate IDs, realized scores and sampled drafts",
+  "finished_at": 1796374196.0294783
+}

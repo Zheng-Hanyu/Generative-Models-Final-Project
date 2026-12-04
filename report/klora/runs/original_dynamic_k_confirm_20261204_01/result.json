@@ -1,0 +1,129 @@
+{
+  "label": "original_dynamic_k_confirm_20261204_01",
+  "rows": [
+    {
+      "role": "best_fixed",
+      "budgets": [
+        7
+      ],
+      "profile": {
+        "id": "confirm-best_fixed",
+        "spec": {
+          "method": "dflash",
+          "num_speculative_tokens": 7,
+          "quantization": "mxfp8",
+          "model": "/home/genai/Generative-Models-Final-Project/checkpoints/klora/original_exactwidth_k1_15_20261204_01/k7"
+        }
+      },
+      "stress": false,
+      "speeds": {
+        "tuning-c1-s317": 278.2028162334603,
+        "tuning-c4-s317": 1056.7772402482512,
+        "tuning-c8-s317": 1333.7442566211741,
+        "tuning-c16-s317": 1321.6911954507034,
+        "tuning-c32-s317": 2679.9513500391745
+      },
+      "score_five_cell_geomean": 1067.9105784767557
+    },
+    {
+      "role": "dynamic",
+      "budgets": [
+        3,
+        7,
+        8
+      ],
+      "profile": {
+        "id": "confirm-dynamic",
+        "spec": {
+          "method": "dflash",
+          "num_speculative_tokens": 8,
+          "num_speculative_tokens_per_batch_size": [
+            [
+              1,
+              1,
+              8
+            ],
+            [
+              2,
+              4,
+              7
+            ],
+            [
+              5,
+              8,
+              8
+            ],
+            [
+              9,
+              16,
+              7
+            ],
+            [
+              17,
+              32,
+              3
+            ]
+          ],
+          "quantization": "mxfp8",
+          "model": "/home/genai/Generative-Models-Final-Project/checkpoints/klora/original_exactwidth_k1_15_20261204_01/k8"
+        }
+      },
+      "stress": false,
+      "speeds": {
+        "tuning-c1-s317": 287.4097216498647,
+        "tuning-c4-s317": 1035.4380107249196,
+        "tuning-c8-s317": 1504.9021498518164,
+        "tuning-c16-s317": 1422.8013566965815,
+        "tuning-c32-s317": 2820.001277871129
+      },
+      "score_five_cell_geomean": 1124.3602392443456
+    }
+  ],
+  "dynamic_over_best_fixed": {
+    "tuning-c1-s317": 1.0330942207597145,
+    "tuning-c4-s317": 0.9798072586060628,
+    "tuning-c8-s317": 1.1283288699321137,
+    "tuning-c16-s317": 1.0765005937800767,
+    "tuning-c32-s317": 1.0522583844031002
+  },
+  "dynamic_over_best_fixed_geomean": 1.05285991346589,
+  "selected_dynamic_profile": {
+    "id": "confirm-dynamic",
+    "spec": {
+      "method": "dflash",
+      "num_speculative_tokens": 8,
+      "num_speculative_tokens_per_batch_size": [
+        [
+          1,
+          1,
+          8
+        ],
+        [
+          2,
+          4,
+          7
+        ],
+        [
+          5,
+          8,
+          8
+        ],
+        [
+          9,
+          16,
+          7
+        ],
+        [
+          17,
+          32,
+          3
+        ]
+      ],
+      "quantization": "mxfp8",
+      "model": "/home/genai/Generative-Models-Final-Project/checkpoints/klora/original_exactwidth_k1_15_20261204_01/k8"
+    }
+  },
+  "scope": "empirical K1-K15 tuning optimum on this B200/vLLM protocol; not a global optimum",
+  "holdout_or_test_used": false,
+  "elapsed_seconds": 322.11774492263794
+}
