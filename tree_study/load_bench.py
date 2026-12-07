@@ -8,7 +8,7 @@ from vllm import SamplingParams
 from vllm.sampling_params import RequestOutputKind
 
 
-def measure(args, llm, cases, categories, study, replays, root, out):
+def measure(args, llm, cases, categories, study, replays, root, out, timing=None):
     bench = root / "src/SpecPilot/research/bench"
     sys.path.insert(0, str(bench))
     from bench import load_items, load_stream, steady_throughput
@@ -24,7 +24,7 @@ def measure(args, llm, cases, categories, study, replays, root, out):
                     add_generation_prompt=True, enable_thinking=True, tokenize=True)
         item["turns"] = [list(getattr(tokens, "input_ids", tokens))]
 
-    def run(items, limit):
+    def run(items, limit, profile=None):
         if study:
             study.start("best", args.budget, args.branching, args.slots)
         params = SamplingParams(temperature=0, max_tokens=limit, detokenize=False,
@@ -32,6 +32,8 @@ def measure(args, llm, cases, categories, study, replays, root, out):
         pending = iter(items)
         active, rows = {}, []
         torch.cuda.synchronize()
+        if profile:
+            profile.start()
         start = time.perf_counter()
         def fill():
             while len(active) < level and (item := next(pending, None)) is not None:
@@ -55,12 +57,14 @@ def measure(args, llm, cases, categories, study, replays, root, out):
     run(warm, 128)
     for repeat in range(args.repeat):
         before = replays.copy() if replays is not None else None
-        rows, seconds = run(stream, 2048)
+        rows, seconds = run(stream, 2048, timing)
         stats = study.metrics() if study else {}
         result = dict(repeat=repeat, gpu=args.gpu, concurrency=level, seconds=seconds,
                       requests=rows, steady=steady_throughput(rows, level), **stats)
         if replays is not None:
             result["full_graph_replays"] = dict(replays-before)
+        if timing:
+            result.update(timing.finish())
         with (out / f"load-c{level}.jsonl").open("a") as f:
             print(json.dumps(result), file=f)
         rate = sum(r["completion_tokens"] for r in rows)/seconds

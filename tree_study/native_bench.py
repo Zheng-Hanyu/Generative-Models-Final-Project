@@ -22,7 +22,7 @@ def count_replays():
     return counts
 
 
-def measure(args, out, llm, cases, categories, requested_lengths, generate, counts):
+def measure(args, out, llm, cases, categories, requested_lengths, generate, counts, timing=None):
     config = llm.llm_engine.vllm_config
     engine = dict(graph_mode=str(config.compilation_config.cudagraph_mode),
                   compilation=str(config.compilation_config.mode),
@@ -42,6 +42,8 @@ def measure(args, out, llm, cases, categories, requested_lengths, generate, coun
                 lengths = requested_lengths(offset, len(group))
                 before = counts.copy()
                 torch.cuda.synchronize()
+                if timing:
+                    timing.start()
                 start = time.perf_counter()
                 outputs = generate([ids for _, ids in group], lengths)
                 torch.cuda.synchronize()
@@ -57,6 +59,8 @@ def measure(args, out, llm, cases, categories, requested_lengths, generate, coun
                 record = dict(engine=engine, full_graph_replays=replays, model=method, repeat=repeat,
                               concurrency=concurrency, gpu=args.gpu, seconds=seconds, output_tps=tps,
                               requests=rows, command=shlex.join(sys.argv))
+                if timing:
+                    record.update(timing.finish())
                 with path.open("a") as f:
                     print(json.dumps(record), file=f)
                 print(f"{method} C={concurrency} round={repeat} {tps:.1f} tok/s full graphs={replays}", flush=True)

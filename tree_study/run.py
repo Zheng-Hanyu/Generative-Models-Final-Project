@@ -70,6 +70,7 @@ def source_metadata(phase, args):
         "commit_graph.py",
         "two_level.py",
         "load_bench.py",
+        "stage_timing.py",
         "q_mlp.py",
         "ragged_gdn.py",
     )
@@ -584,6 +585,11 @@ def main():
             "attention_backend": args.draft_attention_backend,
         }
         study.install()
+    timing = None
+    if os.getenv("TREE_PAIRED_TIMING") == "1":
+        from stage_timing import StageTiming
+        timing = StageTiming()
+        timing.install()
     prefill_graph = not native and os.getenv("TREE_NATIVE_PREFILL_GRAPH") == "1"
     engine_options = {}
     if prefill_graph:
@@ -676,12 +682,12 @@ def main():
         from load_bench import measure
         write_meta(args)
         measure(args, llm, cases, categories, None if native else study,
-                replay_counts if native else None, ROOT, OUT)
+                replay_counts if native else None, ROOT, OUT, timing)
         return
     if native:
         from native_bench import measure
         write_meta(args)
-        measure(args, OUT, llm, cases, categories, requested_lengths, generate_batch, replay_counts)
+        measure(args, OUT, llm, cases, categories, requested_lengths, generate_batch, replay_counts, timing)
         return
     oracle_path = OUT / "ar.json"
     oracle = json.loads(oracle_path.read_text()) if oracle_path.exists() else {}
@@ -729,6 +735,8 @@ def main():
                     lengths = requested_lengths(offset, len(group))
                     study.start(mode, n, k, depth)
                     torch.cuda.synchronize()
+                    if timing:
+                        timing.start()
                     start = time.perf_counter()
                     outputs = generate_batch([ids for _, ids in group], lengths)
                     torch.cuda.synchronize()
@@ -783,6 +791,7 @@ def main():
                         gpu=args.gpu,
                         command=shlex.join(sys.argv),
                         **study.metrics(),
+                        **(timing.finish() if timing else {}),
                     )
                     strict_match = strict_match and record["match"] is not False
                     with path.open("a") as f:

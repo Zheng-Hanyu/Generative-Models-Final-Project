@@ -19,6 +19,17 @@
 
 用 Matplotlib 在仓库根目录运行 `python src/plot_tree_delivery.py` 可从该 CSV 重画 [吞吐对比图](throughput-b200.png)。
 
+### 分段计时复跑
+
+给同一并发档的 chain8 和树形命令同时设置 `TREE_PAIRED_TIMING=1`。该开关在两种实现的 vLLM runner 上使用相同的 CUDA event 边界，保留原有 CUDA Graph 和调度配置。JSONL 中的 `paired_stage_ms` 记录各区间在本轮的毫秒数。
+
+- **目标执行**从 `GPUModelRunner.execute_model` 入口到 `sample` 入口，包含准备操作、模型前向和发射间隙。
+- **采样**覆盖 `GPUModelRunner.sample`。树的图内状态提交计入该区间。参见实现中的 runner 后处理，位于采样区间之外。
+- **草稿提案**覆盖 DFlash2 的 `propose`，包含各自的候选选择及树方法的建树。
+- 目标执行与采样按该步是否含 prefill 分组。混合步中的 decode 行保留在 prefill / 混合组，计时不能用于推断单独某行的成本。
+
+README 的表使用第二轮、按**全部请求的实际输出 token 数**归一化的结果。CUDA event 能跨过主机发射间隙。整轮壁钟还包含请求调度、异步输出处理等开销，因此分段数值用于比较区间成本。
+
 ## 复跑
 
 在 Linux 项目环境下使用单张空闲 B200。项目服务器的 vLLM 0.34.0 环境为 `/home/genai/.pixi/envs/default`。用 `TREE_PYTHON` 可指定带 DFlash2 的同版本环境。目标模型路径默认为 `/home/model/Qwen3.8-27B-FP8`，可由 `TREE_TARGET` 覆盖。草稿权重置于 `${TREE_MODEL_DIR:-models}/Qwen3.8-27B-DFlash2`。服务器使用 `src/vllm` 中与 wheel 同版本的副本。
