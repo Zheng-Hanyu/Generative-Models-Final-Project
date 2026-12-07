@@ -185,6 +185,7 @@ def replay(
     DT_FP32: gl.constexpr = True,
     LAYERS: gl.constexpr = 0,
     PATH: gl.constexpr = 0,
+    PREPARED: gl.constexpr = False,
 ):
     if LAYERS:
         req = gl.program_id(0) // LAYERS
@@ -199,7 +200,7 @@ def replay(
     vv = gl.program_id(2) * BV + gl.arange(0, BV, layout=gl.SliceLayout(1, mat_layout))
     kk_mat = gl.arange(0, K, layout=gl.SliceLayout(0, mat_layout))
     kk = gl.arange(0, K, layout=key_layout)
-    table = ptrs + layer * 10
+    table = ptrs + layer * (12 if PREPARED else 10)
     state = gl.load(table).to(gl.pointer_type(gl.float32))
     slots = gl.load(table + 1).to(gl.pointer_type(gl.int32))
     previous = gl.load(table + 4).to(gl.pointer_type(gl.int32))
@@ -209,6 +210,9 @@ def replay(
     A = gl.load(table + 8).to(gl.pointer_type(gl.float32))
     dtype: gl.constexpr = gl.float32 if DT_FP32 else gl.bfloat16
     dt = gl.load(table + 9).to(gl.pointer_type(dtype))
+    if PREPARED:
+        normalized = gl.load(table + 10).to(gl.pointer_type(gl.float32))
+        gates = gl.load(table + 11).to(gl.pointer_type(gl.float32))
     slot = gl.load(slots + gl.load(previous) - 1).to(gl.int64)
     tile = head * V * K + vv[:, None] * K + kk_mat[None, :]
     mat = gl.load(state + slot * SS + tile)
@@ -216,6 +220,18 @@ def replay(
     bias = gl.load(dt + head).to(gl.float32)
     qh = head // (HV // H)
     steps = gl.load(count)
+    if PREPARED:
+        for i in range(steps):
+            node = gl.load(path + i)
+            key = gl.load(normalized + node*2*H*K + H*K + qh*K + kk_mat)
+            val = gl.load(x + node*D + 2*H*K + head*V + vv).to(gl.float32)
+            mat *= gl.load(gates + node*2*HV + head)
+            beta = gl.load(gates + node*2*HV + HV + head)
+            pred = gl.sum(mat * key[None, :], 1)
+            mat = gl.fma(((val-pred)*beta)[:, None], key[None, :], mat)
+        dest = gl.load(slots + steps - 1).to(gl.int64)
+        gl.store(state + dest * SS + tile, mat)
+        return
     for i in range(steps):
         node = gl.load(path + i)
         key = gl.load(x + node * D + H * K + qh * K + kk).to(gl.float32)
@@ -481,12 +497,18 @@ def prepare_small_tree(
     ST: gl.constexpr,
     N: gl.constexpr,
     SLOT_STRIDE: gl.constexpr,
+    Offsets=None,
 ):
     """Convolve once, normalize the rounded BF16 Q/K, and prepare native gates."""
     node = gl.program_id(0)
     block = gl.program_id(1)
     req = gl.program_id(2)
-    row = req * N + node
+    start = req * N
+    if Offsets is not None:
+        start = gl.load(Offsets + req)
+        if start + node >= gl.load(Offsets + req + 1):
+            return
+    row = start + node
     layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
     head = block * 4 + gl.arange(0, 4, layout=gl.SliceLayout(1, layout))
     k = gl.arange(0, 128, layout=gl.SliceLayout(0, layout))
@@ -496,7 +518,7 @@ def prepare_small_tree(
     acc = gl.full((4, 128), 0, gl.float32, layout=layout)
     for j in gl.static_range(4):
         idx = gl.load(window + row * 4 + j)
-        val = gl.load(x + (req * N + idx) * SX + col, idx >= 0, other=0)
+        val = gl.load(x + (start + idx) * SX + col, idx >= 0, other=0)
         old = gl.load(
             hist + slot * SH + col * SD + (offset + 3 + idx) * ST, idx < 0, other=0
         )
@@ -551,7 +573,10 @@ def verify_leaves(
     tile = gl.program_id(1)
     req = gl.program_id(2)
     row = req * N
-    owned = gl.load(owners + row + node).to(gl.uint32)
+    if N > 32:
+        owned = gl.load(owners + row + node).to(gl.uint64)
+    else:
+        owned = gl.load(owners + row + node).to(gl.uint32)
     if owned == 0:
         return
     head = tile // (V // C)

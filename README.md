@@ -37,7 +37,7 @@ Spec-Bench 和 SPEED-Bench 使用公开文本提示，BurstGPT v2.0 回放请求
 | [src/](src/) | 统一 CLI、负载准备、结果汇总和绘图 |
 | [report/unified_framework/](report/unified_framework/) | 当前框架的复跑命令、结果和图表 |
 | [report/course_study/](report/course_study/) | 课程实验、早期 Suffix 对照、汇总表和命令记录 |
-| [tree_study/](tree_study/) · [树形投机解码报告](report/tree_drafting/results.md) | DSpark / DFlash2 的树搜索、分支状态验证与 B200 耗时消融 |
+| [tree_study/](tree_study/) · [树形投机解码报告](report/tree_drafting/results.md) | DFlash2 树形解码、发布预设和同卡对照 |
 | [results/](results/) | 原始测量和结构化结果 |
 | [logs/](logs/) | 课程实验日志，按运行标签查找 |
 
@@ -49,11 +49,8 @@ python src/unified_framework.py report \
   --results results/processed/unified-framework/summary.json --output replay/report
 ```
 
-## DFlash2 树形投机解码
+## DFlash2 树形推测解码
 
-DFlash2 一次为多个可能的续写生成候选，Qwen3.8-27B-FP8 批量验证并提交接受的路径。在单张 B200、48 条 SpecBench 提示各 128 token 的连续批处理测试中，树形实现于 C1/C4/C16 分别达到 **286.1 / 594.7 / 1,176.8 tok/s**，相对同并发原生 AR 为 **11.8× / 6.1× / 3.2×**，相对原生 DFlash2 链式投机解码为 **3.7× / 2.6× / 1.7×**。
-单并发下树形投机解码生成的token序列与原生ar逐token一致，这是其他类似实现如[SpecPilot](https://arxiv.org/abs/2611.02501)不保证的，但是严格一致性尚未进行数学证明。
+在同一张 B200 上，交付预设的 C1 整轮吞吐达到 **534.9 tok/s**，原生 CUDA Graph chain8 为 **425.2 tok/s**。按 30 条 SpecPilot dev 提示逐请求配对，树形解码为 **1.234×**。C16、C20、C24 闭环负载各测 100 条提示，合计逐请求加速为 **1.021×**。
 
-![原生 AR、原生链式投机解码与树形实现的吞吐对比](report/tree_drafting/tree-vs-native-48p.png)
-
-[实验报告与复现命令](report/tree_drafting/results.md) · [原始输出与运行配置](report/tree_drafting/data/)
+[复跑命令、各并发结果与配对数据](report/tree_drafting/results.md)

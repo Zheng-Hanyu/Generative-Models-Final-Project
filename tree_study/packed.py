@@ -7,6 +7,7 @@ expected by the stock vLLM continuation.
 """
 
 from dataclasses import replace
+import os
 
 import gdn_wy
 import torch
@@ -146,6 +147,26 @@ def _gather_kv(
 
 class PackedVerifier:
     def __init__(self):
+        self.attention_graph = False
+        self.paged_attention = False
+        self.fuse_kv_write = False
+        self.target_graphs = None
+        self.capturing_target = False
+        self.replayed_records = None
+        self.commit_tables = {}
+        self.paged_scratch = {}
+        self.paged_batch_calls = 0
+        self.ancestor_buffers = {}
+        self.attention_graphs = None
+        self.leaf_cols = 16
+        self.certified_head_rows = 0
+        self.certified_head = None
+        self.argmax = lambda logits: logits.argmax(-1)
+        self.commit_graphs = None
+        self.split_wy = False
+        self.pack_ragged_gdn = False
+        self.ragged_gdn = None
+        self.pad48 = None
         self.split_bf16 = True
         self.max_depth = 16
         self.fused_kv = False
@@ -155,6 +176,8 @@ class PackedVerifier:
         self.gdn_graphs = {}
         self.decoder_graph = True
         self.graph_shrink = False
+        self.all_batch_graphs = os.getenv("TREE_ALL_BATCH_GRAPHS") == "1"
+        self.reuse_commit_gates = os.getenv("TREE_REUSE_COMMIT_GATES") == "1"
         self.merge_decoder_graphs = False
         self.decoder_graphs = {}
         self.layouts = {}
@@ -174,7 +197,11 @@ class PackedVerifier:
         self.projection_splits = {}
         self.norm_segments = None
 
-    def begin_batch(self, batch, trees):
+    def begin_batch(self, batch, trees, source=None):
+        self.batch_tree = source
+        self.packed_commit_tables = None
+        self.replayed_records = None
+        self.ragged_gdn = None
         if len(trees) == 1:
             self.begin(batch, trees[0])
             return
@@ -182,11 +209,12 @@ class PackedVerifier:
         self.attention_index = None
         self.uniform = None
         width = trees[0].tokens.shape[1]
+        self.batch_ancestors = None
         batch_size = len(trees)
         if width <= 32 and all(n == width for n in batch.num_scheduled_tokens):
             self.uniform = self.uniform_buffers(batch_size, width, trees[0].depths)
         batch_layout = (
-            self.graph_shrink and self.uniform is not None and batch_size >= 4
+            self.graph_shrink and self.uniform is not None and (batch_size >= 4 or self.all_batch_graphs)
         )
         while len(self.children) < batch_size:
             self.children.append(PackedVerifier())
@@ -195,6 +223,7 @@ class PackedVerifier:
             start, stop = map(int, batch.query_start_loc_np[row : row + 2])
             child.max_depth = self.max_depth
             child.fused_kv = self.fused_kv
+            child.paged_attention = self.paged_attention and self.uniform is None
             plan = None
             if self.uniform is not None:
                 depth, bits, window, paths = self.uniform[:4]
@@ -214,8 +243,14 @@ class PackedVerifier:
             self.requests.append((slice(start, stop), child))
         if batch_layout:
             depth, bits, window, paths = self.uniform[:4]
-            parents = torch.cat([tree.parents[:, :width] for tree in trees])
-            depths = torch.cat([tree.depths[:, :width] for tree in trees])
+            self.batch_ancestors = None
+            if self.paged_attention:
+                key = batch_size, width
+                if key not in self.ancestor_buffers:
+                    self.ancestor_buffers[key] = torch.empty_like(bits)
+                self.batch_ancestors = self.ancestor_buffers[key]
+            parents = source.parents if source is not None else torch.cat([tree.parents[:, :width] for tree in trees])
+            depths = source.depths if source is not None else torch.cat([tree.depths[:, :width] for tree in trees])
             layout[(batch_size,)](
                 parents,
                 depths,
@@ -229,7 +264,14 @@ class PackedVerifier:
                 paths.shape[-1],
                 LEAF_OUTPUTS=True,
                 BATCHED=True,
+                ancestors=self.batch_ancestors,
             )
+        if self.paged_attention and self.uniform is None:
+            self.batch_ancestors = torch.cat([child.ancestors.flatten() for _, child in self.requests])
+        if self.pack_ragged_gdn and self.uniform is None and max(c.n for _, c in self.requests) <= 32:
+            from ragged_gdn import PackedRaggedWY, RaggedGDN
+            self.ragged_gdn = (PackedRaggedWY(self, batch.query_start_loc)
+                               if self.split_wy and self.batch_ancestors is not None else RaggedGDN(self))
         self.active = True
 
     def uniform_buffers(self, requests, n, depth):
@@ -260,9 +302,10 @@ class PackedVerifier:
         self.begin_request(n, int(batch.num_computed_tokens_np[0]), tree)
 
     def begin_request(self, n, prefix, tree, batch_plan=None, *, defer_layout=False):
-        if not 1 <= n <= 32:
-            raise ValueError("Live verification is limited to 32 scheduled tree rows")
+        if not 1 <= n <= 64:
+            raise ValueError("Live verification is limited to 64 scheduled tree rows")
         self.tree = tree
+        self.replayed_records = None
         self.n = n
         self.prefix = prefix
         self.parent = tree.parents[0, :n].contiguous()
@@ -275,12 +318,17 @@ class PackedVerifier:
         if plan is None:
             plan = (
                 torch.empty_like(depth),
-                depth.new_empty((n, 1), dtype=torch.int32),
+                depth.new_empty((n, 1), dtype=torch.int32 if n <= 32 else torch.int64),
                 depth.new_empty((n, 4), dtype=torch.int64),
                 depth.new_empty((n, self.max_path), dtype=torch.int32),
             )
             self.layouts[self.layout_key] = plan
         self.depth, self.bits, self.window, self.paths = plan
+        self.ancestors = None
+        if self.paged_attention and batch_plan is None:
+            if n not in self.ancestor_buffers:
+                self.ancestor_buffers[n] = torch.empty_like(self.bits)
+            self.ancestors = self.ancestor_buffers[n]
         if not defer_layout:
             layout[(1,)](
                 self.parent,
@@ -294,6 +342,7 @@ class PackedVerifier:
                 1,
                 self.max_path,
                 LEAF_OUTPUTS=True,
+                ancestors=self.ancestors,
             )
         if batch_plan is None:
             scratch = self.gdn_scratch.get(self.layout_key)
@@ -326,6 +375,8 @@ class PackedVerifier:
         state_slots=None,
         batch_buffers=None,
         requests=(),
+        batch_ancestors=None,
+        offsets=None,
     ):
         from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
@@ -343,7 +394,12 @@ class PackedVerifier:
         else:
             depth, bits, window, paths, qk, gates = batch_buffers
             batch_size, stride, batch_width = len(requests), slots.stride(0), n
-        x = torch.empty((batch_size * n, d), device=a.device, dtype=mixed_qkv.dtype)
+        if self.reuse_commit_gates:
+            # Commit follows the entire target forward. Each layer must own
+            # the normalized keys and gates consumed by its replay.
+            qk = torch.empty_like(qk).view(-1, 4096)
+            gates = torch.empty_like(gates).view(-1, 2, 48)
+        x = torch.empty((mixed_qkv.shape[0], d), device=a.device, dtype=mixed_qkv.dtype)
         hv = layer.num_v_heads
         h = layer.num_k_heads
         k, v = layer.head_k_dim, layer.head_v_dim
@@ -373,9 +429,15 @@ class PackedVerifier:
             *conv.stride(),
             batch_width,
             stride,
+            offsets,
         )
-        cols = 16
-        gdn_wy.verify_leaves[(n, hv * v // cols, batch_size)](
+        cols = self.leaf_cols
+        ancestors = self.ancestors if batch_buffers is None else batch_ancestors
+        if self.split_wy and ancestors is not None and n <= 32:
+            from split_wy import verify
+            verify(x, qk, gates, ancestors, slots, previous, state, core_attn_out, batch_size, n, stride, offsets)
+        else:
+            gdn_wy.verify_leaves[(n, hv * v // cols, batch_size)](
             x,
             qk,
             gates,
@@ -415,6 +477,7 @@ class PackedVerifier:
                         b[tokens],
                         layer.A_log,
                         layer.dt_bias,
+                        *((qk[tokens], gates[tokens]) if self.reuse_commit_gates else ()),
                     )
                 )
         else:
@@ -432,26 +495,68 @@ class PackedVerifier:
                     b,
                     layer.A_log,
                     layer.dt_bias,
+                    *((qk, gates) if self.reuse_commit_gates else ()),
                 )
             )
+
+    def greedy_head(self, runner, selected):
+        if 0 < selected.shape[0] <= self.certified_head_rows:
+            if self.certified_head is None:
+                from certified_head import prepare
+                self.certified_head = prepare(runner.model_state, self.certified_head_rows)
+            return self.certified_head(selected)
+        if os.getenv("TREE_FUSED_HEAD") == "1":
+            from fused_head import argmax
+            model = runner.model_state.model
+            language = getattr(model, "language_model", model)
+            processor = language.logits_processor
+            if language.lm_head.tp_size != 1 or processor.soft_cap is not None or processor.scale != 1:
+                raise ValueError("Fused head requires unscaled TP1 target logits")
+            return argmax(selected, language.lm_head.weight[:processor.org_vocab_size])
+        return self.argmax(runner.model_state.compute_sample_logits(selected))
 
     def accept(self, runner, hidden, batch):
         from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
-        pred = runner.model_state.compute_sample_logits(
-            hidden[batch.logits_indices]
-        ).argmax(-1)
+        if (self.commit_graphs is not None and self.replayed_records is not None
+                and (not self.requests or self.uniform is not None) and not any(getattr(self, name, None) for name in
+                ("calibration_observer", "first_miss_observer", "tree_observer"))):
+            return self.commit_graphs.run(self, runner, hidden, batch)
+        selected = hidden[batch.logits_indices]
+        pred = self.greedy_head(runner, selected)
+        forced = getattr(self, "forced_ids", None)
+        if forced is not None:
+            pred = torch.where(forced >= 0, forced, pred)
+        calibrate = getattr(self, "calibration_observer", None)
+        if calibrate is not None and not self.requests:
+            calibrate(self.tree, self.n, pred)
+        first_miss = getattr(self, "first_miss_observer", None)
+        if first_miss is not None and not self.requests:
+            first_miss(self.tree, self.n, pred)
+        observer = getattr(self, "tree_observer", None)
+        if observer is not None:
+            requests = [child for _, child in self.requests] or [self]
+            for row, child in enumerate(requests):
+                start, end = map(int, batch.cu_num_logits_np[row : row + 2])
+                observer(child.tree, end - start, pred[start:end])
         if self.uniform is not None:
             from commit import select_and_commit_batch
+            from commit import pointer_tables
             from trees import Tree
 
             children = [child for _, child in self.requests]
             first = children[0]
-            tree = Tree(
+            tree = self.batch_tree or Tree(
                 torch.cat([child.tree.tokens for child in children]),
                 torch.cat([child.tree.parents for child in children]),
                 self.uniform[0],
             )
+            tables = None
+            if self.replayed_records is not None:
+                key = id(self.replayed_records)
+                if key not in self.commit_tables:
+                    self.commit_tables[key] = pointer_tables(self.replayed_records, pred.device)
+                tables = self.commit_tables[key]
             path, out, count, rejected = select_and_commit_batch(
                 tree,
                 first.n,
@@ -460,6 +565,7 @@ class PackedVerifier:
                 [child.layers for child in children],
                 first.gdn_shape,
                 first.max_path,
+                tables=tables,
             )
             self.uniform_path = path, first.n
             for child in children:
@@ -470,6 +576,26 @@ class PackedVerifier:
             self.active = False
         elif self.requests:
             width = max(child.n for _, child in self.requests)
+            if self.pack_ragged_gdn and self.ragged_gdn is not None:
+                from commit import select_and_commit_batch
+                from trees import Tree
+                children = [child for _, child in self.requests]
+                def columns(name):
+                    return torch.cat([torch.nn.functional.pad(
+                        getattr(c.tree, name)[:, :c.n], (0, width-c.n)) for c in children])
+                tree = Tree(columns("tokens"), columns("parents"), None)
+                paths, out, count, rejected = select_and_commit_batch(
+                    tree, width, pred, torch.cat([c.window for c in children]),
+                    [c.layers for c in children], children[0].gdn_shape,
+                    max(c.max_path for c in children), tables=self.packed_commit_tables, offsets=batch.query_start_loc)
+                self.paths_to_pack = [(span.start, paths[i,:c.max_path])
+                                      for i,(span,c) in enumerate(self.requests)]
+                for child in children:
+                    child.layers.clear()
+                    child.active = False
+                self.requests = []
+                self.active = False
+                return SamplerOutput(out, None, None, count, rejected), count, rejected
             out = pred.new_full((len(self.requests), width), -1)
             counts = []
             rejections = []
@@ -490,7 +616,14 @@ class PackedVerifier:
         return SamplerOutput(out, None, None, count, rejected), count, rejected
 
     def commit(self, pred):
-        from commit import select_and_commit
+        from commit import pointer_tables, select_and_commit
+
+        tables = None
+        if self.replayed_records is not None:
+            key = id(self.replayed_records)
+            if key not in self.commit_tables:
+                self.commit_tables[key] = pointer_tables([self.replayed_records], pred.device)
+            tables = self.commit_tables[key]
 
         result = select_and_commit(
             self.tree,
@@ -500,6 +633,7 @@ class PackedVerifier:
             self.layers,
             gdn_shape=self.gdn_shape,
             max_path=self.max_path,
+            tables=tables,
         )
         self.layers.clear()
         self.active = False
@@ -533,6 +667,7 @@ class PackedVerifier:
             batch = self.target_batch
             use_segments = (
                 batch is not None
+                and self.split_bf16
                 and batch.num_reqs > 1
                 and x.shape[0] == batch.num_tokens
             )
@@ -595,17 +730,29 @@ class PackedVerifier:
 
         qwen.fused_gdn_gated_rms_norm = gated_norm
         original_mlp = Qwen3NextMLP.forward
+        use_act_quant = os.getenv("TREE_ACT_QUANT") == "1"
 
         def mlp(layer, x):
+            if getattr(self, "q_mlp_active", False):
+                gate, down = self.q_mlp_views[layer]
+                if self.two_level.weight_only:
+                    return down(layer.act_fn(gate(x)))
+                return down.silu_down(gate(x))
+            if use_act_quant and self.active and x.dtype == torch.bfloat16 and layer.expert_gate is None:
+                kernel = getattr(layer.down_proj.quant_method, "fp8_linear", None)
+                if type(kernel).__name__ == "CutlassFp8BlockScaledMMKernel" and layer.down_proj.tp_size == 1:
+                    from act_quant import target_mlp
+                    return target_mlp(layer, x)
             if (
                 not self.active
+                or self.capturing_target
                 or self.requests
                 or not self.mlp_graph
                 or self.graph_slots is not None
                 or x.shape[0] != self.tree.tokens.shape[1]
             ):
                 return original_mlp(layer, x)
-            key = (layer, x.shape[0])
+            key = (layer, x.shape[0], self.pad48)
             if key not in self.mlp_graphs:
                 static = x.clone()
                 graph = torch.cuda.CUDAGraph()
@@ -630,7 +777,10 @@ class PackedVerifier:
                     self.active
                     and isinstance(x, torch.Tensor)
                     and x.ndim == 2
-                    and x.shape[0] in (9, 17, 24)
+                    and (x.shape[0] in (9, 17, 24) or (
+                        x.shape[0] == 48 and (self.pad48 == "all" or
+                            (self.pad48 == "bf16" and not isinstance(method, Fp8LinearMethod)))
+                    ))
                 ):
                     rows = x.shape[0]
                     padded = torch.nn.functional.pad(
@@ -656,6 +806,10 @@ class PackedVerifier:
                 return original(method, layer, x, *args, **kwargs)
 
             def apply(method, layer, x, *args, **kwargs):
+                if getattr(self, "q_mlp_active", False) and layer in getattr(self, "q_attention_views", {}):
+                    bias = args[0] if args else kwargs.get("bias")
+                    result = self.q_attention_views[layer](x)
+                    return result if bias is None else result + bias
                 batch = self.target_batch
                 if (
                     self.split_bf16
@@ -697,6 +851,16 @@ class PackedVerifier:
 
         original_inputs = DefaultModelState.prepare_inputs
         original_attn = FlashAttentionImpl.forward
+        original_kv_update = FlashAttentionImpl.do_kv_cache_update
+
+        def fuse_write(kv_cache, key):
+            return (self.active and self.fuse_kv_write and self.paged_attention
+                    and kv_cache.dtype == key.dtype == torch.bfloat16 and
+                    (not self.requests or self.batch_ancestors is not None))
+
+        def update_kv(impl, layer, key, value, kv_cache, slot_mapping):
+            if not fuse_write(kv_cache, key):
+                return original_kv_update(impl, layer, key, value, kv_cache, slot_mapping)
         original_gdn = GDN._forward_core
         original_fused = GDN._can_use_fused_gdn_mtp_decode
 
@@ -707,6 +871,7 @@ class PackedVerifier:
         def can_capture():
             return (
                 self.active
+                and not self.capturing_target
                 and not self.requests
                 and self.gdn_graph
                 and self.graph_slots is None
@@ -731,7 +896,7 @@ class PackedVerifier:
                 )
             else:
                 slots, previous = layer_inputs[0]
-            key = module, verifiers[0].layout_key, slots.shape, residual is None
+            key = module, verifiers[0].layout_key, slots.shape, residual is None, self.leaf_cols, self.pad48
             entry = graphs.get(key)
             if entry is None:
                 static = x.clone()
@@ -827,16 +992,17 @@ class PackedVerifier:
             # shrinks. Mixed-width batches keep the request-local eager path.
             batch_capture = (
                 self.active
+                and not self.capturing_target
                 and self.gdn_graph
                 and self.graph_slots is None
                 and self.uniform is not None
                 and (
-                    2 <= len(self.requests) <= (16 if self.graph_shrink else 8)
+                    2 <= len(self.requests) <= (24 if self.graph_shrink else 8)
                     or len(self.requests) == 16
                 )
                 and self.requests[0][1].n <= 32
             )
-            single_capture = can_capture() and self.n <= 32
+            single_capture = can_capture() and self.n <= 64
             return batch_capture, single_capture
 
         def decoder(layer, hidden_states, residual, positions, **kwargs):
@@ -844,6 +1010,13 @@ class PackedVerifier:
                 return original_decoder(layer, x, residual, positions, **kwargs)
 
             batch_capture, single_capture = capture_shape()
+            if (self.attention_graph and single_capture and layer.layer_type == "full_attention"
+                    and not layer.layer_scale and not layer.use_attn_reduce_scatter_for_moe
+                    and not layer.use_fused_allreduce_norm and isinstance(layer.mlp, Qwen3NextMLP)):
+                if self.attention_graphs is None:
+                    from attention_graph import AttentionGraphs
+                    self.attention_graphs = AttentionGraphs()
+                return self.attention_graphs.run(layer, hidden_states, residual, positions, original_mlp)
             if (
                 not (batch_capture or single_capture)
                 or not self.decoder_graph
@@ -867,6 +1040,37 @@ class PackedVerifier:
             model, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
         ):
             batch_capture, single_capture = capture_shape()
+            if (self.target_graphs is not None and os.getenv("TREE_RAGGED_TARGET_GRAPH") == "1"
+                    and self.requests and self.uniform is None and self.split_wy and self.pack_ragged_gdn
+                    and self.batch_ancestors is not None and self.target_batch.num_tokens == 192
+                    and max(c.n for _,c in self.requests) <= 16):
+                self.ragged_gdn.mixer.n = 16
+                return self.target_graphs.run(self, model, original_model, input_ids, positions, inputs_embeds)
+            if self.target_graphs is not None and (single_capture or (
+                    batch_capture and self.graph_shrink and (self.all_batch_graphs or len(self.requests) in (8, 16, 20, 24))
+                    and not self.split_bf16)):
+                tlv = getattr(self, "two_level", None)
+                refine = (tlv is not None and single_capture and self.n == tlv.study.budget
+                          and self.n > tlv.runner.speculator.num_query_per_req)
+                low_precision = refine and (tlv.nvfp4 or tlv.weight_only)
+                if low_precision and not hasattr(self, "q_mlp_views"):
+                    from q_mlp import load
+                    self.q_mlp_views = load(model, tlv.runner.vllm_config.model_config.model, positions.device, tlv.weight_only)
+                    if os.getenv("TREE_Q_ATTN4") == "1":
+                        from q_mlp import attention_projections
+                        self.q_attention_views = attention_projections(model, tlv.weight_only)
+                self.q_mlp_active = low_precision
+                try:
+                    output = self.target_graphs.run(self, model, original_model, input_ids, positions, inputs_embeds)
+                finally:
+                    self.q_mlp_active = False
+                if refine:
+                    ids = tlv.refine(output)
+                    exact_positions = positions[..., :1] + self.depth
+                    embeds = model.embed_input_ids(ids) if inputs_embeds is not None else None
+                    return self.target_graphs.run(self, model, original_model,
+                                                  ids if input_ids is not None else None, exact_positions, embeds)
+                return output
             pp = qwen.get_pp_group()
             if (
                 not self.merge_decoder_graphs
@@ -987,6 +1191,14 @@ class PackedVerifier:
             # Present a compact chronological KV sequence for every query
             # to the engine's stock FA4 kernel in one launch.
             pages = kv_cache.transpose(1, 2)
+            if verifier.paged_attention and query.dtype == pages.dtype == torch.bfloat16:
+                from paged_tree_attention import forward
+
+                verifier.layers.append(("kv", pages, attn_metadata.slot_mapping))
+                return forward(query, pages, attn_metadata.block_table, attn_metadata.slot_mapping,
+                               attn_metadata.seq_lens, verifier.ancestors, impl.scale, output,
+                               verifier.paged_scratch, new_k=key if verifier.fuse_kv_write else None,
+                               new_v=value if verifier.fuse_kv_write else None)
             if verifier.attention_index is None:
                 n = verifier.n
                 device = query.device
@@ -1116,6 +1328,18 @@ class PackedVerifier:
         def attn(impl, layer, query, key, value, kv_cache, meta, output, *args, **kw):
             if self.requests:
                 pages = kv_cache.transpose(1, 2)
+                if self.batch_ancestors is not None and pages.dtype == query.dtype == torch.bfloat16:
+                    from paged_tree_attention import forward
+                    self.paged_batch_calls += 1
+                    for tokens, child in self.requests:
+                        child.layers.append(("kv", pages, meta.slot_mapping[tokens]))
+                    return forward(query, pages, meta.block_table, meta.slot_mapping, meta.seq_lens,
+                                   self.batch_ancestors, impl.scale, output, self.paged_scratch,
+                                   batch=len(self.requests), new_k=key if self.fuse_kv_write else None,
+                                   new_v=value if self.fuse_kv_write else None,
+                                   offsets=meta.query_start_loc if self.uniform is None else None,
+                                   max_width=(self.ragged_gdn.mixer.n if self.capturing_target and self.uniform is None
+                                              else max(child.n for _, child in self.requests)))
                 if self.attention_index is None:
                     batch_attention_plan(meta, pages.shape[1], query.device)
                 for tokens, child in self.requests:
@@ -1166,7 +1390,11 @@ class PackedVerifier:
                 meta = get_forward_context().attn_metadata[layer.prefix]
                 assert meta.num_spec_decodes == len(self.requests)
                 assert meta.num_prefills == meta.num_decodes == 0
+                if self.ragged_gdn is not None:
+                    self.ragged_gdn.run(layer, mixed_qkv, b, a, core_attn_out, meta)
+                    return
                 if self.uniform is not None:
+                    self.requests[0][1].split_wy = self.split_wy
                     self.requests[0][1].gdn(
                         layer,
                         mixed_qkv,
@@ -1177,6 +1405,7 @@ class PackedVerifier:
                         or (meta.spec_state_indices_tensor, meta.num_accepted_tokens),
                         self.uniform,
                         self.requests,
+                        self.batch_ancestors if self.graph_shrink else None,
                     )
                     return
                 for row, (tokens, child) in enumerate(self.requests):
@@ -1198,6 +1427,8 @@ class PackedVerifier:
 
         DefaultModelState.prepare_inputs = inputs
         FlashAttentionImpl.forward = attn
+        if self.fuse_kv_write:
+            FlashAttentionImpl.do_kv_cache_update = update_kv
         GDN._forward_core = core
         GDN.forward_cuda = gdn_forward
         Qwen3_5DecoderLayer.forward = decoder

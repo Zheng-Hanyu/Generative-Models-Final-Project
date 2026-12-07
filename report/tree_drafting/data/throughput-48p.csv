@@ -1,4 +1,0 @@
-concurrency,ar,native_chain,tree,tree_speedup_vs_ar,tree_speedup_vs_chain
-1,24.2,78.3,286.1,11.8,3.65
-4,96.9,224.4,594.7,6.14,2.65
-16,366.4,701.6,1176.8,3.21,1.68

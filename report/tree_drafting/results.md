@@ -1,51 +1,44 @@
-# B200 上的 DFlash2 树形投机解码
+# B200 上的 DFlash2 树形推测解码
 
-DFlash2 平行提出多个候选续写，Qwen3.8-27B-FP8 批量验证树节点，解码器只提交被接受的路径。实现按并发调整树宽，并用 CUDA Graph 和融合 KV 收集减少验证开销。
+交付预设 `--specpilot-optimized` 使用目标模型 CUDA Graph、分页树注意力和按接受路径提交缓存。C1 用 32 个验证节点和 16 个草稿槽。C16、C20、C24 用 9 个验证节点、8 个草稿槽、FP8 草稿、异步调度和融合排序。C1 和 C24 启用 SiLU 门控乘积与 FP8 量化融合，缩放张量采用 B200 CUTLASS 消费的紧凑列主序。
 
-## 当前实现
+## 实测
 
-单张 B200，vLLM 0.34，16 条 SpecBench 提示，每条最多 128 个输出 token。continuous + ragged 场景下，两轮共 32 条请求。每条输出的 token ID 序列与独立原生 greedy AR 的同长度前缀匹配。结论为 empirical / conditional on `H_visit`。
+单张 B200 GPU0，vLLM 0.34.0，Qwen3.8-27B-FP8，TP1，显存比例 0.78。三组使用 greedy、同一提示集和 2048 输出 token 上限。原生 AR 和 DFlash2 chain8 均开启 CUDA Graph。两轮取第二轮，C1 用 30 条提示逐条运行，C16/C20/C24 每档按相同请求流闭环运行 100 条提示。
 
-| 并发 | 逐 token 匹配 |
-|---:|---:|
-| 1 | [32/32](data/c1/) |
-| 4 | [32/32](data/c4/) |
-| 8 | [32/32](data/c8/) |
-| 16 | [32/32](data/c16/) |
+| 并发 | 原生 AR tok/s | 原生 chain8 tok/s | 交付树形 tok/s | 逐请求树 / chain8 |
+|---:|---:|---:|---:|---:|
+| 1 | 115.8 | 425.2 | 534.9 | 1.234× |
+| 16 | 1203.9 | 3300.5 | 3414.9 | 0.983× [0.960, 1.006] |
+| 20 | 1359.2 | 3159.9 | 3405.4 | 1.028× [1.007, 1.051] |
+| 24 | 1488.9 | 3951.9 | 4292.8 | 1.053× [1.024, 1.085] |
 
+吞吐是整轮输出 token 总数除以用时。加速比取逐请求几何平均，括号内为配对 bootstrap 区间。C16/C20/C24 合计 300 条请求，树相对 chain8 为 1.021× [1.006, 1.035]，相对 AR 为 2.676× [2.612, 2.740]。GPU7 上 C1 独立复测为 538.4 对 427.5 tok/s，逐请求为 1.236×。本项目的 B200 测量与 SpecPilot 的 H100 报告仍有差距。全负载逐 token 等价性尚未验证。
 
-## 48 提示并发对照
+[GPU0 最终预设和两条原生对照的逐请求数据](paired-hot-runs.csv)
 
-单张 B200，48 条 SpecBench 提示，每条 128 token，原生 DFlash2 链式取 k=7，吞吐包含 prefill，取第二轮。
+## 复跑
 
-| 并发 | 原生 AR | 原生 DFlash2 链式 | 树形 | 树形 / AR | 树形 / 链式 |
-|---|---:|---:|---:|---:|---:|
-| C1 | 24.2 | 78.3 | 286.1 | 11.8× | 3.65× |
-| C4 | 96.9 | 224.4 | 594.7 | 6.1× | 2.65× |
-| C16 | 366.4 | 701.6 | 1,176.8 | 3.2× | 1.68× |
-
-![48 提示下原生 AR、原生链式与树形的吞吐](tree-vs-native-48p.png)
-
-一致性按顺序 AR（C1）的同长度前缀比较：树形 C1 48/48、C4 48/48、C16 47/48（prompt 95，首个差异在 token 41）。原生链式 C1 48/48、C4 15/48、C16 13/48；原生 AR 在 C4/C16 也只有 13/48、18/48 与 C1 相同。批处理路径本身不保序，因此这里以顺序 AR 作为参考；C16 的 prompt 95 是 48 提示集上的已知边界，一致性仍为 empirical / conditional on `H_visit`，不做全量宣称。
-
-[绘图数据](data/throughput-48p.csv) · [汇总](data/throughput-48p-summary.json) · [原始输出](data/throughput-48p/) · [绘图脚本](../../src/plot_tree_throughput.py)
-
-更早的 4 提示 × 64 token 历史对照见 [initial-study.md](initial-study.md)。
-
-## 复现
-
-使用 vLLM 0.34 环境和空闲 B200。将 `TREE_TARGET` 指向 Qwen3.8-27B-FP8 权重，将 `TREE_MODEL_DIR` 设为含 `Qwen3.8-27B-DFlash2` 子目录的路径。`TREE_PYTHON` 指向该环境的 Python。默认提示文件为仓库的 `data/spec_bench/question.jsonl`。
+在 Linux 项目环境下使用单张空闲 B200。项目服务器的 vLLM 0.34.0 环境为 `/home/genai/.pixi/envs/default`。用 `TREE_PYTHON` 可指定带 DFlash2 的同版本环境。目标模型路径默认为 `/home/model/Qwen3.8-27B-FP8`，可由 `TREE_TARGET` 覆盖。草稿权重置于 `${TREE_MODEL_DIR:-models}/Qwen3.8-27B-DFlash2`。服务器使用 `src/vllm` 中与 wheel 同版本的副本。
 
 ```bash
-export TREE_GPU=7 TREE_SAMPLES=16 TREE_GPU_MEM=0.82
-export TREE_RUN_DIR=results-tree-study
-bash tree_study/on_gpu.sh ar
-for c in 1 4 8 16; do
-  bash tree_study/on_gpu.sh live --concurrency "$c" --continuous --ragged --repeat 2
-done
-bash tree_study/on_gpu.sh kernels --small-engineering
-bash tree_study/on_gpu.sh kernels --tree-wy
-python src/plot_tree_throughput.py
+git clone https://github.com/StargazerX0/SpecPilot.git src/SpecPilot
+git -C src/SpecPilot checkout --detach 1058dc29481150e66ae11b8e8cf55ed60caf254a
+nvidia-smi -i 0,7
+tmux new-session -s tree-final
 ```
 
-绘图使用 Matplotlib 和仓库已有的字体及绘图样式。每组 live 结果附带源码 SHA-256 和输出 token ID。
+在 tmux 中选择一张空闲卡。启动器监视选定的 GPU，退出码 75 表示占用或独占锁冲突。运行配置、日志和输出位于 `results-specpilot-port/`，成功完成并通过独占监控的记录带 `complete` 标记。
+
+```bash
+set -e
+gpu=0
+bash tree_study/port_bench.sh "$gpu" final-tree-c1 live --specpilot-optimized --specpilot-dev --concurrency 1 --repeat 2
+bash tree_study/port_bench.sh "$gpu" final-chain-c1 live --score-policy native --slots 8 --specpilot-dev --concurrency 1 --repeat 2
+bash tree_study/port_bench.sh "$gpu" final-ar-c1 ar --specpilot-dev --concurrency 1 --repeat 2
+for c in 16 20 24; do
+  bash tree_study/port_bench.sh "$gpu" "final-tree-c$c" live --specpilot-optimized --specpilot-load --concurrency "$c" --repeat 2
+  bash tree_study/port_bench.sh "$gpu" "final-chain-c$c" live --score-policy native --slots 8 --specpilot-load --concurrency "$c" --repeat 2
+  bash tree_study/port_bench.sh "$gpu" "final-ar-c$c" ar --specpilot-load --concurrency "$c" --repeat 2
+done
+```
