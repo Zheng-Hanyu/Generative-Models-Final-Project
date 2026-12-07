@@ -17,6 +17,8 @@
 
 [GPU0 最终预设和两条原生对照的逐请求数据](paired-hot-runs.csv)
 
+用 Matplotlib 在仓库根目录运行 `python src/plot_tree_delivery.py` 可从该 CSV 重画 [吞吐对比图](throughput-b200.png)。
+
 ## 复跑
 
 在 Linux 项目环境下使用单张空闲 B200。项目服务器的 vLLM 0.34.0 环境为 `/home/genai/.pixi/envs/default`。用 `TREE_PYTHON` 可指定带 DFlash2 的同版本环境。目标模型路径默认为 `/home/model/Qwen3.8-27B-FP8`，可由 `TREE_TARGET` 覆盖。草稿权重置于 `${TREE_MODEL_DIR:-models}/Qwen3.8-27B-DFlash2`。服务器使用 `src/vllm` 中与 wheel 同版本的副本。
